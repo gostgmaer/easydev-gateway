@@ -1,0 +1,204 @@
+name: EasyDev Gateway CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_tag:
+        description: "Gateway image tag to deploy (default: newly built commit SHA tag)"
+        required: false
+        default: ""
+      skip_deploy:
+        description: "Build & push image only without triggering deployment"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: easydev-gateway-cicd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 0. Detect which paths changed
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+      tests: ${{ steps.filter.outputs.tests }}
+      workflow: ${{ steps.filter.outputs.workflow }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths
+        id: filter
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            app:
+              - 'app.js'
+              - 'server.js'
+              - 'config/**'
+              - 'middleware/**'
+              - 'routes/**'
+              - 'utils/**'
+              - 'package.json'
+              - 'Dockerfile'
+              - '.dockerignore'
+            tests:
+              - 'tests/**'
+            workflow:
+              - '.github/workflows/cicd.yml'
+
+  # ---------------------------------------------------------------------------
+  # 1. Run gateway tests when app/tests/workflow changed
+  # ---------------------------------------------------------------------------
+  verify:
+    name: Test Gateway
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.app == 'true' ||
+      needs.changes.outputs.tests == 'true' ||
+      needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run unit tests
+        run: npm test
+
+  # ---------------------------------------------------------------------------
+  # 2. Build & Push Gateway Image to GHCR ONLY when gateway runtime changed
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: Build & Push Gateway Image
+    needs: [changes, verify]
+    if: >-
+      needs.verify.result == 'success' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' ||
+       needs.changes.outputs.app == 'true' ||
+       needs.changes.outputs.workflow == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: sha-${{ steps.short_sha.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Compute short SHA tag
+        id: short_sha
+        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/easydev-gateway-standalone
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable=true
+
+      - name: Build & push gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=easydev-gateway-standalone
+          cache-to: type=gha,mode=min,scope=easydev-gateway-standalone
+
+  # ---------------------------------------------------------------------------
+  # 3. Optional standalone deploy for this service (waits for approval)
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy Gateway (Approval Required)
+    needs: [changes, verify, build-and-push]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      needs.build-and-push.result == 'success' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.skip_deploy != true))
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: easydev-gateway-production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Validate deployment secrets
+        env:
+          TARGET_HOST: ${{ secrets.DEPLOY_HOST || secrets.ORACLE_VM_HOST }}
+          TARGET_USER: ${{ secrets.DEPLOY_USER || secrets.ORACLE_VM_USER }}
+          TARGET_KEY: ${{ secrets.DEPLOY_SSH_KEY || secrets.ORACLE_VM_SSH_KEY }}
+        run: |
+          if [ -z "$TARGET_HOST" ] || [ -z "$TARGET_USER" ] || [ -z "$TARGET_KEY" ]; then
+            echo "::error::Missing server SSH secrets (set DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY in Settings > Environments > production)."
+            exit 1
+          fi
+
+      - name: Pull and restart easydev-gateway on server
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/easydev' }}
+          GHCR_ORG: ${{ vars.GHCR_ORG || github.repository_owner }}
+          GHCR_USER: ${{ vars.GHCR_USERNAME || secrets.GHCR_USERNAME || github.actor }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT || secrets.GITHUB_TOKEN }}
+          GATEWAY_IMAGE_TAG: ${{ inputs.deploy_tag || needs.build-and-push.outputs.image_tag || 'latest' }}
+        with:
+          host: ${{ secrets.DEPLOY_HOST || secrets.ORACLE_VM_HOST }}
+          username: ${{ secrets.DEPLOY_USER || secrets.ORACLE_VM_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY || secrets.ORACLE_VM_SSH_KEY }}
+          port: ${{ vars.DEPLOY_SSH_PORT || secrets.DEPLOY_SSH_PORT || vars.ORACLE_VM_SSH_PORT || secrets.ORACLE_VM_SSH_PORT || '22' }}
+          envs: DEPLOY_PATH,GHCR_ORG,GHCR_USER,GHCR_TOKEN,GATEWAY_IMAGE_TAG
+          script: |
+            set -euo pipefail
+            cd "$DEPLOY_PATH"
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            export GHCR_ORG GATEWAY_IMAGE_TAG
+            docker compose -f docker-compose.prod.yml pull easydev-gateway
+            docker compose -f docker-compose.prod.yml up -d --wait --no-deps easydev-gateway
+            docker compose -f docker-compose.prod.yml ps easydev-gateway
