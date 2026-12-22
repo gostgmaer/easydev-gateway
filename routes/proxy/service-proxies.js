@@ -2,6 +2,7 @@ import express from "express";
 import { verifyAccessTokenAsync } from "../../config/jwt.js";
 import logger from "../../utils/logger.js";
 import { authenticate } from "../../middleware/auth.js";
+import { getSessionContext, isIntrospectionEnabled } from "../../utils/iamIntrospection.js";
 import { services } from "../../config/services.js";
 import { buildProxy, serviceUnavailable } from "./http-proxy-builder.js";
 
@@ -17,6 +18,10 @@ const optionalAuthenticate = async (req, _res, next) => {
   const token = authHeader.split(" ")[1];
   try {
     const decoded = await verifyAccessTokenAsync(token);
+    // A signed-out session is treated as no session at all.
+    if (decoded.sessionId && isIntrospectionEnabled() && (await getSessionContext(decoded.sessionId)) === null) {
+      throw new Error("Session has been revoked or expired");
+    }
     const roleFromArray = Array.isArray(decoded.roles) ? decoded.roles[0] : undefined;
     req.user = {
       id: decoded.sub,

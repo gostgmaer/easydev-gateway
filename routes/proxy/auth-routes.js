@@ -9,6 +9,8 @@ import { getRuntimeTenantFallback } from "../../utils/tenantFallback.js";
 import { addGatewaySignatureHeaders } from "../../utils/gatewayHmac.js";
 import { setAuthCookies, clearAuthCookies } from "./auth-cookies.js";
 import { buildProxy, extractCookie } from "./http-proxy-builder.js";
+import { verifyAccessTokenAsync } from "../../config/jwt.js";
+import { markSessionRevoked } from "../../utils/iamIntrospection.js";
 
 const router = express.Router();
 
@@ -219,16 +221,25 @@ router.post("/auth/logout", express.json({ limit: "1mb" }), async (req, res, nex
       { refreshToken },
       { headers, timeout: 10000, validateStatus: () => true },
     );
+    if (response.status < 400 && req.headers.authorization?.startsWith("Bearer ")) {
+      const decoded = await verifyAccessTokenAsync(req.headers.authorization.split(" ")[1]).catch(() => null);
+      markSessionRevoked(decoded?.sessionId);
+    }
     return res.status(response.status).json(response.data);
   } catch (err) {
     next(err);
   }
 });
 
-router.post("/auth/session", express.json({ limit: "1mb" }), (req, res) => {
+router.post("/auth/session", express.json({ limit: "1mb" }), async (req, res) => {
   const { accessToken, refreshToken, accessExpiresIn, refreshExpiresIn } = req.body ?? {};
   if (!accessToken || !refreshToken) {
     return res.status(400).json({ success: false, message: "AccessToken and RefreshToken are required" });
+  }
+  try {
+    await verifyAccessTokenAsync(String(accessToken));
+  } catch {
+    return res.status(401).json({ success: false, message: "Invalid or expired access token" });
   }
   setAuthCookies(res, { accessToken, refreshToken, accessExpiresIn, refreshExpiresIn });
   return res.status(200).json({ success: true, message: "Session cookies established." });

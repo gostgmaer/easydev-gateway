@@ -49,6 +49,30 @@ export function resolveFileServiceRole(user) {
   return "user";
 }
 
+const fileUploadProxyReq = (proxyReq, req) => {
+  const userId = req.user?.id || "anonymous";
+  const userEmail = req.user?.email || "";
+  const userRole = resolveFileServiceRole(req.user);
+
+  proxyReq.setHeader("x-user-id", userId);
+  proxyReq.setHeader("x-user-role", userRole);
+  proxyReq.setHeader("x-user-email", userEmail);
+
+  const hmac = createFileServiceHmac({
+    userId,
+    userEmail,
+    userRole,
+    secret: config.fileUpload?.gatewayHmacSecret,
+  });
+  if (hmac) proxyReq.setHeader("X-Gateway-HMAC", hmac);
+
+  proxyReq.removeHeader("x-user-name");
+  proxyReq.removeHeader("x-session-id");
+  proxyReq.removeHeader("x-request-id");
+  proxyReq.removeHeader("authorization");
+  proxyReq.removeHeader("x-gateway-timestamp");
+};
+
 /**
  * EasyDev Gateway Service Registry:
  * Strictly scoped to IAM, File Upload, Lead & Project Management, and Notifications.
@@ -84,32 +108,21 @@ export const services = [
     target: config.fileUpload.serviceUrl,
     routes: [
       {
-        path: "/files",
+        path: "/files/local-download",
+        type: "public",
+        rewrite: "/api/files/local-download",
+      },
+      {
+        path: "/files/upload",
         type: "optional-bearer",
+        rewrite: "/api/files/upload",
+        onProxyReq: fileUploadProxyReq,
+      },
+      {
+        path: "/files",
+        type: "bearer",
         rewrite: "/api/files",
-        onProxyReq(proxyReq, req) {
-          const userId = req.user?.id || "anonymous";
-          const userEmail = req.user?.email || "";
-          const userRole = resolveFileServiceRole(req.user);
-
-          proxyReq.setHeader("x-user-id", userId);
-          proxyReq.setHeader("x-user-role", userRole);
-          proxyReq.setHeader("x-user-email", userEmail);
-
-          const hmac = createFileServiceHmac({
-            userId,
-            userEmail,
-            userRole,
-            secret: config.fileUpload?.gatewayHmacSecret,
-          });
-          if (hmac) proxyReq.setHeader("X-Gateway-HMAC", hmac);
-
-          proxyReq.removeHeader("x-user-name");
-          proxyReq.removeHeader("x-session-id");
-          proxyReq.removeHeader("x-request-id");
-          proxyReq.removeHeader("authorization");
-          proxyReq.removeHeader("x-gateway-timestamp");
-        },
+        onProxyReq: fileUploadProxyReq,
       },
     ],
   },
@@ -120,8 +133,10 @@ export const services = [
     routes: [
       { path: "/leads/health", type: "public", rewrite: "/api/leads/health" },
       { path: "/leads/submit", type: "public", rewrite: "/api/leads/submit" },
+      { path: "/leads/proposal/info/:key", type: "public", rewrite: "/api/leads/proposal/info/:key" },
       { path: "/leads/proposal/view/:key", type: "public", rewrite: "/api/leads/proposal/view/:key" },
       { path: "/leads/proposal/accept/:key", type: "public", rewrite: "/api/leads/proposal/accept/:key" },
+      { path: "/leads/proposal/decline/:key", type: "public", rewrite: "/api/leads/proposal/decline/:key" },
       { path: "/leads/:id/proposal/view/:v", type: "public", rewrite: "/api/leads/:id/proposal/view/:v" },
       { path: "/leads", type: "bearer", rewrite: "/api/leads" },
       { path: "/contact/submit", type: "public", rewrite: "/api/contact/submit" },
