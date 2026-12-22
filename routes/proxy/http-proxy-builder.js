@@ -40,7 +40,17 @@ export function buildProxy(target, basePath, serviceName, options = {}) {
   return createProxyMiddleware({
     target,
     changeOrigin: true,
-    pathRewrite: (path) => `${basePath}${path}`,
+    pathRewrite: (path, req) => {
+      let resolvedBase = basePath;
+      if (resolvedBase.includes(":") && req?.params) {
+        for (const [k, v] of Object.entries(req.params)) {
+          resolvedBase = resolvedBase.replace(new RegExp(`:${k}\\b`, "g"), encodeURIComponent(String(v)));
+        }
+        if (path === "/") return resolvedBase;
+        if (path.startsWith("/?")) return `${resolvedBase}${path.slice(1)}`;
+      }
+      return `${resolvedBase}${path}`;
+    },
     proxyTimeout: 30000,
     timeout: 30000,
     on: {
