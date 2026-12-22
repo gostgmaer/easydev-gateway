@@ -51,8 +51,9 @@ export function buildProxy(target, basePath, serviceName, options = {}) {
       }
       return `${resolvedBase}${path}`;
     },
-    proxyTimeout: 30000,
-    timeout: 30000,
+    // Upstream limit only. The client socket is closed by server.timeout, which server.js keeps longer than
+    // this, so a slow service gets a 504 answer instead of a dropped connection.
+    proxyTimeout: options.proxyTimeout ?? config.performance.requestTimeout,
     on: {
       proxyReq(proxyReq, req) {
         const { tenantId } = getRuntimeTenantFallback();
@@ -101,9 +102,13 @@ export function buildProxy(target, basePath, serviceName, options = {}) {
       error(err, _req, res) {
         logProxyError(`${serviceName} proxy error`, err);
         if (!res.headersSent) {
-          res.status(502).json({
+          // http-proxy aborts the upstream request on proxyTimeout, which surfaces as ECONNRESET.
+          const timedOut = ["ECONNRESET", "ETIMEDOUT", "ESOCKETTIMEDOUT"].includes(err?.code);
+          res.status(timedOut ? 504 : 502).json({
             success: false,
-            message: `${serviceName} is currently unavailable. Please try again later.`,
+            message: timedOut
+              ? `${serviceName} took too long to respond. Please try again.`
+              : `${serviceName} is currently unavailable. Please try again later.`,
           });
         }
       },

@@ -116,3 +116,24 @@ test("Parameterized gateway proxy routes resolve :key, :v, and :token instead of
     upstream.close();
   }
 });
+
+test("A slow upstream gets a 504 answer, not a dropped connection", async () => {
+  const http = await import("node:http");
+  const express = (await import("express")).default;
+  const { buildProxy } = await import("../routes/proxy/http-proxy-builder.js");
+  const upstream = http.createServer(() => {});
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const app = express();
+  app.use("/slow", buildProxy(`http://127.0.0.1:${upstream.address().port}`, "/slow", "Lead", { proxyTimeout: 200 }));
+  const gw = app.listen(0, "127.0.0.1");
+  await new Promise((r) => gw.once("listening", r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${gw.address().port}/slow`);
+    assert.equal(res.status, 504);
+    assert.match((await res.json()).message, /took too long/);
+  } finally {
+    gw.close();
+    upstream.closeAllConnections();
+    upstream.close();
+  }
+});

@@ -25,11 +25,11 @@ export const authenticate = async (req, res, next) => {
 
     if (decoded.sessionId && isIntrospectionEnabled()) {
       const sessionContext = await getSessionContext(decoded.sessionId);
-      if (sessionContext) {
+      if (sessionContext && !sessionContext.unavailable) {
         roles = sessionContext.roles || [];
         permissions = sessionContext.permissions || [];
         tenantSlug = sessionContext.tenantSlug || "";
-      } else if (!config.iam.introspectionFailOpen) {
+      } else if (!sessionContext || !config.iam.introspectionFailOpen) {
         return res.status(401).json({
           success: false,
           message: "Session has been revoked or expired",

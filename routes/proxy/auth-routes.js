@@ -10,6 +10,7 @@ import { addGatewaySignatureHeaders } from "../../utils/gatewayHmac.js";
 import { setAuthCookies, clearAuthCookies } from "./auth-cookies.js";
 import { buildProxy, extractCookie } from "./http-proxy-builder.js";
 import { verifyAccessTokenAsync } from "../../config/jwt.js";
+import { markSessionRevoked } from "../../utils/iamIntrospection.js";
 
 const router = express.Router();
 
@@ -220,6 +221,10 @@ router.post("/auth/logout", express.json({ limit: "1mb" }), async (req, res, nex
       { refreshToken },
       { headers, timeout: 10000, validateStatus: () => true },
     );
+    if (response.status < 400 && req.headers.authorization?.startsWith("Bearer ")) {
+      const decoded = await verifyAccessTokenAsync(req.headers.authorization.split(" ")[1]).catch(() => null);
+      markSessionRevoked(decoded?.sessionId);
+    }
     return res.status(response.status).json(response.data);
   } catch (err) {
     next(err);

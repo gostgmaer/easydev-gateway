@@ -50,7 +50,8 @@ async function startServer() {
   server = app.listen(PORT, () => {
     logger.info(`EasyDev Gateway running on port ${PORT} [${config.app.nodeEnv}]`);
   });
-  server.timeout = REQUEST_TIMEOUT;
+  // Longer than the upstream proxy timeout, so the gateway can still answer 504 when a service is slow.
+  server.timeout = REQUEST_TIMEOUT + 10000;
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 66000;
 
